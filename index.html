@@ -436,14 +436,15 @@ function handleKeyDown(e) {
 function handleKeyUp(e) {
   if (e.code === "Space" || e.code === "ArrowUp") pressUp();
 }
-// Bound on BOTH window and document, and canvas gets an explicit focus grab
-// on every pointer interaction — this combination keeps keybinds working
-// whether the page is opened directly, embedded in an iframe/preview, or
-// hosted behind a wrapper that intercepts focus differently.
+// Bound on window, and canvas gets an explicit focus grab on every
+// pointer interaction — this keeps keybinds working whether the page is
+// opened directly, embedded in an iframe/preview, or hosted behind a
+// wrapper that intercepts focus differently. (Deliberately NOT also bound
+// on document — keydown bubbles from document to window for the same
+// event, so binding both fires every key twice, which is invisible for
+// one-shot actions but cancels out toggles like pause/blackout/mute.)
 window.addEventListener("keydown", handleKeyDown);
-document.addEventListener("keydown", handleKeyDown);
 window.addEventListener("keyup", handleKeyUp);
-document.addEventListener("keyup", handleKeyUp);
 canvas.addEventListener("mousedown", handlePointerDown);
 window.addEventListener("mouseup", pressUp);
 canvas.addEventListener("touchstart", handlePointerDown, { passive: false });
