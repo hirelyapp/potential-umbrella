@@ -28,6 +28,21 @@
     color: rgba(255,255,255,0.45); font-size: 12px; letter-spacing: 0.4px;
     pointer-events: none; text-align: center; width: 100%;
   }
+  /* Generic "page is loading" cover. Clicks pass straight through to the canvas. */
+  #loader {
+    position: fixed; inset: 0; background: #ffffff; z-index: 10;
+    display: none; align-items: center; justify-content: center;
+    pointer-events: none;
+  }
+  #loader .ring {
+    width: 54px; height: 54px; box-sizing: border-box;
+    border: 6px solid #e5e7eb; border-top-color: #6b7280; border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  html.cover #loader { display: flex; }
+  html.cover #hint { display: none; }
+  html.cover canvas { cursor: default; }
 </style>
 </head>
 <body>
@@ -35,6 +50,7 @@
   <canvas id="game" width="1280" height="720" tabindex="0"></canvas>
 </div>
 <div id="hint">SPACE / CLICK / TAP = jump &nbsp;•&nbsp; P = pause &nbsp;•&nbsp; ESC = menu &nbsp;•&nbsp; M = mute</div>
+<div id="loader"><div class="ring"></div></div>
 
 <script>
 (() => {
@@ -51,15 +67,15 @@ const CFG = {
   HAZARD_BOX: 15,
 };
 
-// Global physics constants — kept IDENTICAL across every level so that
-// difficulty is a function of speed / density / margin, never of the
-// underlying jump feel. This lets every obstacle be verified with the
-// same formulas (see generateLevel below).
+// Global physics constants — identical across every level, so difficulty
+// is a function of speed / density / margin, never of jump feel.
+// Ship thrust is deliberately 75% of the original values (less twitchy).
 const PHYS = {
   GRAVITY: 2100,
   CUBE_JUMP_VEL: 760,
-  SHIP_UP_ACCEL: 2650,
-  SHIP_MAX_VY: 560,
+  SHIP_UP_ACCEL: 1988,   // was 2650  (x0.75)
+  SHIP_MAX_UP: 420,      // was 560   (x0.75)  upward speed cap
+  SHIP_MAX_DOWN: 560,    // falling speed cap unchanged
   PAD_YELLOW_VEL: 1000,
   PAD_PINK_VEL: 1320,
   ORB_YELLOW_VEL: 760,
@@ -75,7 +91,7 @@ const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
 
 // ============================================================
-// SEEDED RNG (deterministic, reproducible level layouts)
+// SEEDED RNG
 // ============================================================
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -95,21 +111,20 @@ function weightedPick(rand, entries) {
 
 // ============================================================
 // LEVEL GENERATOR
-// Every horizontal gap is derived from maxGapDist(speed, velocity) * a
-// fraction strictly less than 1 — meaning it is mathematically guaranteed
-// to be within the achievable jump/pad/orb envelope for that level's
-// speed. Difficulty scales via: higher speed (less on-screen reaction
-// time), a fraction closer to 1 (less margin for a mistimed tap), denser
-// obstacles, and more mode-switch complexity — never via "impossible"
-// geometry. Ship/ball/gravity sections are continuous tunnels (both
-// boundaries always present) so a player can never fall into a void —
-// failure only comes from touching a hazard or a wall, which is always
-// avoidable with correct timing.
+// - Gaps are always a fraction (<1) of the provable jump/pad/orb range.
+// - Mode / gravity portals are FULL-HEIGHT barriers (cannot be avoided).
+// - Ground is continuous around every portal and section, so no voids.
+// - Ship tunnels start/end at ground level; ball corridors keep both a
+//   floor and a ceiling; gravity sections rise under a ceiling.
+// Every level is additionally verified by an automated bot that plays it
+// with the real physics (see test notes in chat).
 // ============================================================
 function generateLevel(cfg) {
   const rand = mulberry32(cfg.seed);
   const blocks = [], hazards = [], pads = [], orbs = [], portals = [];
   const FLOOR_Y = CFG.FLOOR_Y;
+  const PV = CFG.PLAYER_SIZE;
+  const speed = cfg.speed;
   let cursor = 0;
 
   blocks.push({ x: -600, y: FLOOR_Y, w: 600 + cfg.startRunway, h: 360, ground: true });
@@ -120,9 +135,13 @@ function generateLevel(cfg) {
     blocks.push({ x: cursor, y: FLOOR_Y, w: len, h: 360, ground: true });
     cursor += len;
   }
+  function addPortal(kind) {
+    portals.push({ x: cursor, y: -3000, w: 46, h: 6000, kind });
+    ground(46);
+  }
 
-  const gCube = maxGapDist(cfg.speed, PHYS.CUBE_JUMP_VEL);
-  const gYOrb = maxGapDist(cfg.speed, PHYS.ORB_YELLOW_VEL);
+  const gCube = maxGapDist(speed, PHYS.CUBE_JUMP_VEL);
+  const gYOrb = maxGapDist(speed, PHYS.ORB_YELLOW_VEL);
   const stepH = Math.min(60, maxHeight(PHYS.CUBE_JUMP_VEL) * 0.4);
 
   function addSpikeCluster() {
@@ -141,96 +160,113 @@ function generateLevel(cfg) {
     blocks.push({ x: cursor, y: FLOOR_Y - stepH, w, h: 360, ground: false });
     cursor += w;
   }
-  function addGap() {
-    cursor += gCube * cfg.gapFraction;
-  }
+  function addGap() { cursor += gCube * cfg.gapFraction; }
   function addPadGap() {
     const strong = rand() < 0.5;
     const vel = strong ? PHYS.PAD_PINK_VEL : PHYS.PAD_YELLOW_VEL;
-    const gap = maxGapDist(cfg.speed, vel) * cfg.gapFraction;
+    const gap = maxGapDist(speed, vel) * cfg.gapFraction;
     pads.push({ x: cursor - 15, y: FLOOR_Y - 14, w: 34, h: 14, kind: strong ? "pink" : "yellow", triggered: false });
     cursor += gap;
   }
   function addOrbGap() {
-    const gap1 = gCube * cfg.gapFraction * 0.55;
-    cursor += gap1;
-    orbs.push({ x: cursor, y: FLOOR_Y - maxHeight(PHYS.CUBE_JUMP_VEL) * 0.85, r: 22, kind: rand() < 0.5 ? "yellow" : "pink" });
-    const gap2 = gYOrb * cfg.gapFraction * 0.6;
-    cursor += gap2;
+    // The orb sits exactly at the APEX of a normal jump (where the arc is flat),
+    // so it is reachable even if the first takeoff is early or late.
+    const kind = rand() < 0.5 ? "yellow" : "pink";
+    const vOrb = kind === "pink" ? PHYS.ORB_PINK_VEL : PHYS.ORB_YELLOW_VEL;
+    const apexH = maxHeight(PHYS.CUBE_JUMP_VEL);
+    const gap1 = gCube * 0.5;
+    const t2 = (vOrb + Math.sqrt(vOrb * vOrb + 2 * PHYS.GRAVITY * apexH)) / PHYS.GRAVITY; // flight time after the orb press
+    const reach = gap1 + speed * t2;
+    orbs.push({ x: cursor + gap1, y: FLOOR_Y - PV / 2 - apexH, r: 22, kind });
+    cursor += Math.max(reach * cfg.gapFraction, gap1 + 60);
   }
 
+  // ---- SHIP: sine tunnel that starts and ends exactly at ground level ----
   function buildShipSection() {
-    ground(160);
-    portals.push({ x: cursor, y: FLOOR_Y - 260, w: 46, h: 320, kind: "ship" });
-    cursor += 100;
-    const wavelength = cfg.shipWavelength;
+    const lambda = cfg.shipWavelength;
     const halfGap = cfg.shipHalfGap;
-    const maxAmp = (0.55 * PHYS.SHIP_MAX_VY / cfg.speed) * (wavelength / (2 * Math.PI));
+    const waves = Math.max(1, Math.round(cfg.shipSectionLen / lambda));
+    const totalLen = waves * lambda;
+    // Upward speed needed to track the tunnel = amp*2*PI/lambda*speed.
+    // Keep it at <= 55% of the (reduced) upward speed cap, then 70% of that.
+    const maxAmp = (0.55 * PHYS.SHIP_MAX_UP / speed) * (lambda / (2 * Math.PI));
     const amp = Math.min(maxAmp * 0.7, 150);
-    const baseline = FLOOR_Y - 260;
-    const segLen = 40;
-    const totalLen = cfg.shipSectionLen;
+    const centerAt = (x) => (FLOOR_Y - halfGap - amp) + amp * Math.cos((2 * Math.PI * x) / lambda);
+
+    ground(Math.max(220, speed * 0.5));
+    addPortal("ship");
+    ground(Math.max(180, speed * 0.45));
     const startX = cursor;
-    for (let x = 0; x < totalLen; x += segLen) {
-      const center = baseline + amp * Math.sin((2 * Math.PI * x) / wavelength);
-      blocks.push({ x: startX + x, y: center + halfGap, w: segLen + 2, h: 500, ground: false });
-      blocks.push({ x: startX + x, y: center - halfGap - 500, w: segLen + 2, h: 500, ground: false });
+    const nSeg = Math.round(totalLen / 40);
+    const segLen = totalLen / nSeg;
+    for (let i = 0; i < nSeg; i++) {
+      const cx = centerAt((i + 0.5) * segLen);
+      blocks.push({ x: startX + i * segLen, y: cx + halfGap, w: segLen + 1, h: 600, ground: false });
+      blocks.push({ x: startX + i * segLen, y: cx - halfGap - 600, w: segLen + 1, h: 600, ground: false });
+    }
+    if (cfg.shipSpikeEvery) {
+      let sx = cfg.shipSpikeEvery, onFloor = true;
+      while (sx < totalLen - 220) {
+        const cx = centerAt(sx);
+        if (onFloor) hazards.push({ x: startX + sx, y: cx + halfGap - 30, w: 28, h: 30, kind: "spike" });
+        else hazards.push({ x: startX + sx, y: cx - halfGap, w: 28, h: 30, kind: "spikeDown" });
+        onFloor = !onFloor;
+        sx += cfg.shipSpikeEvery;
+      }
     }
     cursor = startX + totalLen;
-    const exitCenter = baseline + amp * Math.sin((2 * Math.PI * totalLen) / wavelength);
-    const dropNeeded = Math.abs(FLOOR_Y - (exitCenter + halfGap));
-    const approach = cfg.speed * Math.sqrt((2 * dropNeeded) / PHYS.GRAVITY) * 1.3 + 140;
-    cursor += approach;
-    portals.push({ x: cursor, y: FLOOR_Y - 260, w: 46, h: 320, kind: "cube" });
-    cursor += 100;
-    ground(170);
+    ground(Math.max(220, speed * 0.5));
+    addPortal("cube");
+    ground(Math.max(300, speed * 0.9));
   }
 
+  // ---- BALL: closed corridor (floor + ceiling), spikes alternate sides ----
   function buildBallSection() {
-    ground(160);
-    portals.push({ x: cursor, y: FLOOR_Y - 90, w: 46, h: 150, kind: "ball" });
-    cursor += 100;
-    const corridorHalf = cfg.ballCorridorHalf;
-    const ceilBottom = FLOOR_Y - corridorHalf * 2;
-    const minInterval = cfg.speed * cfg.ballMinFlipSec;
+    const ch = cfg.ballCorridorHalf;
+    const ceilBottom = FLOOR_Y - 2 * ch;
+    const tCross = Math.sqrt((2 * (2 * ch - PV)) / PHYS.GRAVITY);   // time to fall floor->ceiling
+    const interval = speed * Math.max(cfg.ballMinFlipSec, tCross + 0.22);
     const totalLen = cfg.ballSectionLen;
-    blocks.push({ x: cursor, y: FLOOR_Y, w: totalLen, h: 360, ground: true });
-    blocks.push({ x: cursor, y: ceilBottom - 360, w: totalLen, h: 360, ground: false });
-    let hx = cursor + minInterval * 0.9;
-    let onFloor = true;
-    while (hx < cursor + totalLen - 70) {
+    ground(Math.max(220, speed * 0.5));
+    addPortal("ball");
+    const startX = cursor;
+    ground(totalLen + 46);
+    blocks.push({ x: startX, y: ceilBottom - 600, w: totalLen + 46, h: 600, ground: false });
+    let hx = startX + interval * 1.1, onFloor = true;
+    while (hx < startX + totalLen - 90) {
       if (onFloor) hazards.push({ x: hx, y: FLOOR_Y - 30, w: 28, h: 30, kind: "spike" });
       else hazards.push({ x: hx, y: ceilBottom, w: 28, h: 30, kind: "spikeDown" });
       onFloor = !onFloor;
-      hx += minInterval;
+      hx += interval;
     }
-    cursor += totalLen;
-    portals.push({ x: cursor, y: FLOOR_Y - 90, w: 46, h: 150, kind: "cube" });
-    cursor += 100;
-    ground(170);
+    portals.push({ x: startX + totalLen, y: -3000, w: 46, h: 6000, kind: "cube" });
+    ground(Math.max(300, speed * 0.9));
   }
 
+  // ---- GRAVITY: portal flips gravity, player rises UNDER a ceiling block ----
   function buildGravitySection() {
-    ground(160);
-    portals.push({ x: cursor, y: FLOOR_Y - 150, w: 46, h: 220, kind: "gravUp" });
-    cursor += 50;
-    const riseNeeded = 480;
-    const approach = cfg.speed * Math.sqrt((2 * riseNeeded) / PHYS.GRAVITY) * 1.25 + 110;
-    cursor += approach;
-    const newFloorBottom = FLOOR_Y - riseNeeded;
-    const len = cfg.gravSectionLen;
-    blocks.push({ x: cursor, y: newFloorBottom - 500, w: len, h: 500, ground: false });
-    hazards.push({ x: cursor + len * 0.45, y: newFloorBottom, w: 28, h: 30, kind: "spikeDown" });
-    cursor += len;
-    const approach2 = cfg.speed * Math.sqrt((2 * riseNeeded) / PHYS.GRAVITY) * 1.25 + 110;
-    cursor += approach2;
-    portals.push({ x: cursor, y: FLOOR_Y - 150, w: 46, h: 220, kind: "gravDown" });
-    cursor += 50;
-    ground(170);
+    const CEIL_Y = 120;
+    const rise = FLOOR_Y - PV - CEIL_Y;
+    const tRise = Math.sqrt((2 * rise) / PHYS.GRAVITY);
+    const nSp = cfg.gravSpikes || 1;
+    const spacing = Math.max(450, speed * 0.9);
+    const len = speed * tRise + 350 + nSp * spacing + 300;
+    ground(Math.max(220, speed * 0.5));
+    addPortal("gravUp");
+    const startX = cursor;
+    blocks.push({ x: startX, y: CEIL_Y - 600, w: len, h: 600, ground: false });
+    ground(len);
+    for (let k = 0; k < nSp; k++) {
+      hazards.push({ x: startX + speed * tRise + 350 + k * spacing + spacing * 0.5, y: CEIL_Y, w: 28, h: 30, kind: "spikeDown" });
+    }
+    portals.push({ x: startX + len, y: -3000, w: 46, h: 6000, kind: "gravDown" });
+    ground(46);
+    ground(Math.max(320, speed * tRise + 260));
   }
 
   const specials = (cfg.specialSections || []).slice().sort((a, b) => a.atIndex - b.atIndex);
   let specialIdx = 0;
+  let prevType = null;
 
   for (let i = 0; i < cfg.obstacleCount; i++) {
     if (specialIdx < specials.length && specials[specialIdx].atIndex === i) {
@@ -239,9 +275,13 @@ function generateLevel(cfg) {
       else if (st === "ball") buildBallSection();
       else if (st === "gravity") buildGravitySection();
       specialIdx++;
+      prevType = null;
       continue;
     }
-    const runLen = cfg.runMin + rand() * (cfg.runMax - cfg.runMin);
+    // never shorter than 0.32s of travel, so landing + next reaction is always fair at high speed
+    let runLen = Math.max(cfg.runMin + rand() * (cfg.runMax - cfg.runMin), speed * 0.32);
+    // after a hazard the player needs room for a full, separate jump before the next obstacle
+    if (prevType === "spikes" || prevType === "saw") runLen = Math.max(runLen, gCube * 0.9);
     ground(runLen);
     const type = weightedPick(rand, cfg.basicPool);
     if (type === "gap") addGap();
@@ -250,6 +290,7 @@ function generateLevel(cfg) {
     else if (type === "step") addStep();
     else if (type === "padGap") addPadGap();
     else if (type === "orbGap") addOrbGap();
+    prevType = type;
   }
 
   ground(600);
@@ -257,65 +298,132 @@ function generateLevel(cfg) {
 }
 
 // ============================================================
-// PALETTES
+// PALETTES (20)
 // ============================================================
+function pal(bgTop, bgBottom, blockA, blockB, hazard, cube, ship, ball) {
+  return { bgTop, bgBottom, blockA, blockB, hazard, accent: blockA, player: { cube, ship, ball } };
+}
 const PALETTES = [
-  { bgTop: "#16302c", bgBottom: "#0a1512", blockA: "#4fe3c1", blockB: "#0e6e57", hazard: "#ff6b6b", accent: "#4fe3c1", player: { cube: "#4fe3c1", ship: "#7fd8ff", ball: "#ffd166" } },
-  { bgTop: "#142840", bgBottom: "#0a1420", blockA: "#4fb3ff", blockB: "#1a5fa8", hazard: "#ff5c7a", accent: "#4fb3ff", player: { cube: "#4fb3ff", ship: "#8fe0ff", ball: "#ffd166" } },
-  { bgTop: "#241a3d", bgBottom: "#100a1c", blockA: "#b98bff", blockB: "#5a3a99", hazard: "#ff4d6d", accent: "#b98bff", player: { cube: "#b98bff", ship: "#8fe0ff", ball: "#ffd166" } },
-  { bgTop: "#3a2410", bgBottom: "#180f06", blockA: "#ffb454", blockB: "#a5590c", hazard: "#ff3b3b", accent: "#ffb454", player: { cube: "#ffb454", ship: "#7fd8ff", ball: "#ffe15a" } },
-  { bgTop: "#0f2a33", bgBottom: "#06141a", blockA: "#4be3ff", blockB: "#0e7a99", hazard: "#ff4dd2", accent: "#4be3ff", player: { cube: "#4be3ff", ship: "#ff4dd2", ball: "#ffe15a" } },
-  { bgTop: "#2a0f14", bgBottom: "#120608", blockA: "#ff5c7a", blockB: "#7a0e22", hazard: "#ffffff", accent: "#ff5c7a", player: { cube: "#ff5c7a", ship: "#ffffff", ball: "#ffd166" } },
-  { bgTop: "#332a0a", bgBottom: "#171304", blockA: "#ffe15a", blockB: "#8a7300", hazard: "#ff2d55", accent: "#ffe15a", player: { cube: "#ffe15a", ship: "#7fd8ff", ball: "#ff2d55" } },
-  { bgTop: "#1c0f2e", bgBottom: "#0a0512", blockA: "#c56aff", blockB: "#4b1a80", hazard: "#5affea", accent: "#c56aff", player: { cube: "#c56aff", ship: "#5affea", ball: "#ffe15a" } },
-  { bgTop: "#0a1f0a", bgBottom: "#030a03", blockA: "#39ff6a", blockB: "#0b7a2a", hazard: "#ff0044", accent: "#39ff6a", player: { cube: "#39ff6a", ship: "#5affea", ball: "#ffe15a" } },
-  { bgTop: "#1a0505", bgBottom: "#050101", blockA: "#ff2d2d", blockB: "#5a0a0a", hazard: "#ffffff", accent: "#ff2d2d", player: { cube: "#ff2d2d", ship: "#ffffff", ball: "#ffe15a" } },
+  pal("#16302c", "#0a1512", "#4fe3c1", "#0e6e57", "#ff6b6b", "#4fe3c1", "#7fd8ff", "#ffd166"),
+  pal("#142840", "#0a1420", "#4fb3ff", "#1a5fa8", "#ff5c7a", "#4fb3ff", "#8fe0ff", "#ffd166"),
+  pal("#241a3d", "#100a1c", "#b98bff", "#5a3a99", "#ff4d6d", "#b98bff", "#8fe0ff", "#ffd166"),
+  pal("#3a2410", "#180f06", "#ffb454", "#a5590c", "#ff3b3b", "#ffb454", "#7fd8ff", "#ffe15a"),
+  pal("#0f2a33", "#06141a", "#4be3ff", "#0e7a99", "#ff4dd2", "#4be3ff", "#ff4dd2", "#ffe15a"),
+  pal("#2a0f14", "#120608", "#ff5c7a", "#7a0e22", "#ffffff", "#ff5c7a", "#ffffff", "#ffd166"),
+  pal("#332a0a", "#171304", "#ffe15a", "#8a7300", "#ff2d55", "#ffe15a", "#7fd8ff", "#ff2d55"),
+  pal("#1c0f2e", "#0a0512", "#c56aff", "#4b1a80", "#5affea", "#c56aff", "#5affea", "#ffe15a"),
+  pal("#0a1f0a", "#030a03", "#39ff6a", "#0b7a2a", "#ff0044", "#39ff6a", "#5affea", "#ffe15a"),
+  pal("#1a0505", "#050101", "#ff2d2d", "#5a0a0a", "#ffffff", "#ff2d2d", "#ffffff", "#ffe15a"),
+  pal("#2e1030", "#12051a", "#ff7ad9", "#8a1f6b", "#fff275", "#ff7ad9", "#7af0ff", "#fff275"),
+  pal("#0a2a4a", "#04101e", "#3ad1ff", "#0b5d86", "#ff8a3d", "#3ad1ff", "#a6ffcb", "#ff8a3d"),
+  pal("#1c2a07", "#080d02", "#c6ff3d", "#5b7d0a", "#ff3d9a", "#c6ff3d", "#7af0ff", "#ff3d9a"),
+  pal("#1d2c3f", "#0a1018", "#e6f6ff", "#6a94b8", "#ff4d4d", "#e6f6ff", "#7fd8ff", "#ffd166"),
+  pal("#3a0d05", "#140302", "#ff8a1f", "#8a2a00", "#fff1b8", "#ff8a1f", "#fff1b8", "#ffffff"),
+  pal("#2a1445", "#0d0618", "#ffd24d", "#8a6a00", "#ff5cd6", "#ffd24d", "#7fd8ff", "#ff5cd6"),
+  pal("#122a26", "#050e0c", "#7dffd6", "#1f7a63", "#ff5c5c", "#7dffd6", "#ffffff", "#ff5c5c"),
+  pal("#2a0a18", "#0d0208", "#ff4d79", "#7a1030", "#4dffe3", "#ff4d79", "#4dffe3", "#ffe14d"),
+  pal("#08104a", "#02041a", "#5c7dff", "#1a2a9a", "#ffe14d", "#5c7dff", "#ffe14d", "#ff5cd6"),
+  pal("#1a1a1a", "#000000", "#f2f2f2", "#555555", "#ff2a2a", "#ffffff", "#bbbbbb", "#ff2a2a"),
 ];
 
 // ============================================================
-// LEVEL DEFINITIONS — difficulty 1 (easy) to 10 (very hard)
-// gapFraction is always < 1: every gap stays inside the provable
-// jump/pad/orb range for that level's own speed.
+// LEVEL DEFINITIONS — 20 levels, difficulty 1 (easy) to 20 (brutal)
 // ============================================================
+const P_EASY = [["gap", 3], ["spikes", 3], ["step", 2]];
+const P_MID = [["gap", 2], ["spikes", 3], ["step", 2], ["padGap", 2], ["orbGap", 2], ["saw", 2]];
+const P_HARD = [["gap", 2], ["spikes", 4], ["step", 2], ["padGap", 3], ["orbGap", 3], ["saw", 4]];
+
 const LEVEL_CFGS = [
   { seed: 1, name: "First Steps", difficulty: 1, speed: 260, gapFraction: 0.40, startRunway: 520, runMin: 280, runMax: 440, maxSpikeCluster: 1, obstacleCount: 9,
     basicPool: [["gap", 3], ["spikes", 2], ["step", 1]], specialSections: [] },
   { seed: 2, name: "Warm Up", difficulty: 2, speed: 280, gapFraction: 0.45, startRunway: 480, runMin: 250, runMax: 400, maxSpikeCluster: 2, obstacleCount: 11,
-    basicPool: [["gap", 3], ["spikes", 3], ["step", 2]], specialSections: [] },
+    basicPool: P_EASY, specialSections: [] },
   { seed: 3, name: "Getting Real", difficulty: 3, speed: 300, gapFraction: 0.50, startRunway: 440, runMin: 230, runMax: 370, maxSpikeCluster: 2, obstacleCount: 13,
     basicPool: [["gap", 3], ["spikes", 3], ["step", 2], ["padGap", 2]], specialSections: [] },
   { seed: 4, name: "Orb Training", difficulty: 4, speed: 310, gapFraction: 0.55, startRunway: 420, runMin: 210, runMax: 350, maxSpikeCluster: 3, obstacleCount: 15,
     basicPool: [["gap", 2], ["spikes", 3], ["step", 2], ["padGap", 2], ["orbGap", 2]], specialSections: [] },
   { seed: 5, name: "Ship Intro", difficulty: 5, speed: 320, gapFraction: 0.58, startRunway: 420, runMin: 200, runMax: 330, maxSpikeCluster: 3, obstacleCount: 14,
-    basicPool: [["gap", 2], ["spikes", 3], ["step", 2], ["padGap", 2], ["orbGap", 2], ["saw", 2]],
-    specialSections: [{ type: "ship", atIndex: 7 }], shipWavelength: 800, shipHalfGap: 115, shipSectionLen: 1500 },
+    basicPool: P_MID, specialSections: [{ type: "ship", atIndex: 7 }],
+    shipWavelength: 800, shipHalfGap: 120, shipSectionLen: 1600, shipSpikeEvery: 700 },
   { seed: 6, name: "Ball Games", difficulty: 6, speed: 340, gapFraction: 0.62, startRunway: 400, runMin: 190, runMax: 310, maxSpikeCluster: 3, obstacleCount: 15,
-    basicPool: [["gap", 2], ["spikes", 3], ["step", 2], ["padGap", 2], ["orbGap", 2], ["saw", 2]],
-    specialSections: [{ type: "ball", atIndex: 5 }, { type: "gravity", atIndex: 10 }],
-    ballCorridorHalf: 105, ballSectionLen: 1300, ballMinFlipSec: 0.85, gravSectionLen: 900 },
+    basicPool: P_MID, specialSections: [{ type: "ball", atIndex: 5 }, { type: "gravity", atIndex: 10 }],
+    ballCorridorHalf: 100, ballSectionLen: 1400, ballMinFlipSec: 0.85, gravSpikes: 1 },
   { seed: 7, name: "Speed Up", difficulty: 7, speed: 380, gapFraction: 0.66, startRunway: 380, runMin: 170, runMax: 280, maxSpikeCluster: 4, obstacleCount: 17,
     basicPool: [["gap", 2], ["spikes", 4], ["step", 2], ["padGap", 2], ["orbGap", 2], ["saw", 3]],
     specialSections: [{ type: "ship", atIndex: 6 }, { type: "ship", atIndex: 13 }],
-    shipWavelength: 720, shipHalfGap: 105, shipSectionLen: 1450 },
+    shipWavelength: 720, shipHalfGap: 110, shipSectionLen: 1500, shipSpikeEvery: 520 },
   { seed: 8, name: "Gravity Chaos", difficulty: 8, speed: 410, gapFraction: 0.70, startRunway: 360, runMin: 160, runMax: 260, maxSpikeCluster: 4, obstacleCount: 18,
     basicPool: [["gap", 2], ["spikes", 4], ["step", 2], ["padGap", 2], ["orbGap", 2], ["saw", 3]],
     specialSections: [{ type: "gravity", atIndex: 4 }, { type: "ball", atIndex: 9 }, { type: "gravity", atIndex: 14 }],
-    ballCorridorHalf: 100, ballSectionLen: 1400, ballMinFlipSec: 0.7, gravSectionLen: 1000 },
+    ballCorridorHalf: 95, ballSectionLen: 1500, ballMinFlipSec: 0.7, gravSpikes: 2 },
   { seed: 9, name: "Overdrive", difficulty: 9, speed: 460, gapFraction: 0.75, startRunway: 340, runMin: 150, runMax: 240, maxSpikeCluster: 5, obstacleCount: 20,
     basicPool: [["gap", 2], ["spikes", 4], ["step", 2], ["padGap", 2], ["orbGap", 2], ["saw", 3]],
     specialSections: [{ type: "ship", atIndex: 5 }, { type: "ball", atIndex: 11 }, { type: "gravity", atIndex: 16 }],
-    shipWavelength: 650, shipHalfGap: 100, shipSectionLen: 1500,
-    ballCorridorHalf: 95, ballSectionLen: 1400, ballMinFlipSec: 0.6, gravSectionLen: 1000 },
-  { seed: 10, name: "Insanity", difficulty: 10, speed: 520, gapFraction: 0.82, startRunway: 320, runMin: 140, runMax: 220, maxSpikeCluster: 5, obstacleCount: 22,
-    basicPool: [["gap", 2], ["spikes", 5], ["step", 2], ["padGap", 3], ["orbGap", 3], ["saw", 4]],
+    shipWavelength: 650, shipHalfGap: 104, shipSectionLen: 1500, shipSpikeEvery: 460,
+    ballCorridorHalf: 92, ballSectionLen: 1400, ballMinFlipSec: 0.6, gravSpikes: 2 },
+  { seed: 10, name: "Gauntlet", difficulty: 10, speed: 520, gapFraction: 0.80, startRunway: 320, runMin: 140, runMax: 220, maxSpikeCluster: 5, obstacleCount: 22,
+    basicPool: P_HARD,
     specialSections: [{ type: "ship", atIndex: 4 }, { type: "gravity", atIndex: 9 }, { type: "ball", atIndex: 14 }, { type: "ship", atIndex: 19 }],
-    shipWavelength: 600, shipHalfGap: 92, shipSectionLen: 1600,
-    ballCorridorHalf: 88, ballSectionLen: 1500, ballMinFlipSec: 0.5, gravSectionLen: 1100 },
+    shipWavelength: 620, shipHalfGap: 100, shipSectionLen: 1600, shipSpikeEvery: 440,
+    ballCorridorHalf: 90, ballSectionLen: 1500, ballMinFlipSec: 0.6, gravSpikes: 2 },
+
+  // ---- Levels 11-20 ----
+  { seed: 11, name: "Afterglow", difficulty: 11, speed: 480, gapFraction: 0.80, startRunway: 320, runMin: 130, runMax: 210, maxSpikeCluster: 5, obstacleCount: 24,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ship", atIndex: 6 }, { type: "ball", atIndex: 13 }, { type: "gravity", atIndex: 19 }],
+    shipWavelength: 640, shipHalfGap: 100, shipSectionLen: 1600, shipSpikeEvery: 440,
+    ballCorridorHalf: 90, ballSectionLen: 1500, ballMinFlipSec: 0.6, gravSpikes: 2 },
+  { seed: 12, name: "Turbine", difficulty: 12, speed: 500, gapFraction: 0.81, startRunway: 320, runMin: 130, runMax: 210, maxSpikeCluster: 5, obstacleCount: 25,
+    basicPool: P_HARD,
+    specialSections: [{ type: "gravity", atIndex: 5 }, { type: "ship", atIndex: 11 }, { type: "ball", atIndex: 17 }, { type: "ship", atIndex: 22 }],
+    shipWavelength: 630, shipHalfGap: 98, shipSectionLen: 1600, shipSpikeEvery: 430,
+    ballCorridorHalf: 88, ballSectionLen: 1500, ballMinFlipSec: 0.6, gravSpikes: 2 },
+  { seed: 13, name: "Static", difficulty: 13, speed: 520, gapFraction: 0.82, startRunway: 320, runMin: 125, runMax: 200, maxSpikeCluster: 5, obstacleCount: 26,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ship", atIndex: 4 }, { type: "ball", atIndex: 9 }, { type: "gravity", atIndex: 14 }, { type: "ship", atIndex: 20 }],
+    shipWavelength: 620, shipHalfGap: 96, shipSectionLen: 1700, shipSpikeEvery: 420,
+    ballCorridorHalf: 86, ballSectionLen: 1600, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 14, name: "Vortex", difficulty: 14, speed: 540, gapFraction: 0.83, startRunway: 320, runMin: 120, runMax: 195, maxSpikeCluster: 5, obstacleCount: 27,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ball", atIndex: 4 }, { type: "gravity", atIndex: 9 }, { type: "ship", atIndex: 14 }, { type: "ball", atIndex: 21 }],
+    shipWavelength: 610, shipHalfGap: 94, shipSectionLen: 1700, shipSpikeEvery: 410,
+    ballCorridorHalf: 84, ballSectionLen: 1600, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 15, name: "Redline", difficulty: 15, speed: 560, gapFraction: 0.84, startRunway: 320, runMin: 120, runMax: 190, maxSpikeCluster: 5, obstacleCount: 28,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ship", atIndex: 5 }, { type: "gravity", atIndex: 10 }, { type: "ball", atIndex: 15 }, { type: "gravity", atIndex: 22 }],
+    shipWavelength: 600, shipHalfGap: 92, shipSectionLen: 1700, shipSpikeEvery: 400,
+    ballCorridorHalf: 82, ballSectionLen: 1600, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 16, name: "Meltdown", difficulty: 16, speed: 580, gapFraction: 0.85, startRunway: 320, runMin: 115, runMax: 185, maxSpikeCluster: 5, obstacleCount: 29,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ball", atIndex: 5 }, { type: "ship", atIndex: 11 }, { type: "gravity", atIndex: 17 }, { type: "ball", atIndex: 24 }],
+    shipWavelength: 590, shipHalfGap: 90, shipSectionLen: 1800, shipSpikeEvery: 390,
+    ballCorridorHalf: 80, ballSectionLen: 1700, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 17, name: "Zero G", difficulty: 17, speed: 600, gapFraction: 0.86, startRunway: 320, runMin: 110, runMax: 180, maxSpikeCluster: 5, obstacleCount: 30,
+    basicPool: P_HARD,
+    specialSections: [{ type: "gravity", atIndex: 4 }, { type: "ball", atIndex: 9 }, { type: "gravity", atIndex: 15 }, { type: "ship", atIndex: 21 }, { type: "ball", atIndex: 27 }],
+    shipWavelength: 580, shipHalfGap: 88, shipSectionLen: 1800, shipSpikeEvery: 380,
+    ballCorridorHalf: 78, ballSectionLen: 1700, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 18, name: "Apex", difficulty: 18, speed: 620, gapFraction: 0.87, startRunway: 320, runMin: 110, runMax: 175, maxSpikeCluster: 5, obstacleCount: 31,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ship", atIndex: 4 }, { type: "gravity", atIndex: 9 }, { type: "ball", atIndex: 15 }, { type: "ship", atIndex: 21 }, { type: "gravity", atIndex: 27 }],
+    shipWavelength: 570, shipHalfGap: 86, shipSectionLen: 1800, shipSpikeEvery: 370,
+    ballCorridorHalf: 78, ballSectionLen: 1700, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 19, name: "Terminal", difficulty: 19, speed: 640, gapFraction: 0.88, startRunway: 320, runMin: 105, runMax: 170, maxSpikeCluster: 5, obstacleCount: 32,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ball", atIndex: 4 }, { type: "ship", atIndex: 9 }, { type: "gravity", atIndex: 14 }, { type: "ball", atIndex: 20 }, { type: "ship", atIndex: 26 }],
+    shipWavelength: 560, shipHalfGap: 85, shipSectionLen: 1800, shipSpikeEvery: 360,
+    ballCorridorHalf: 76, ballSectionLen: 1800, ballMinFlipSec: 0.6, gravSpikes: 3 },
+  { seed: 20, name: "Final Boss", difficulty: 20, speed: 660, gapFraction: 0.88, startRunway: 320, runMin: 100, runMax: 165, maxSpikeCluster: 5, obstacleCount: 34,
+    basicPool: P_HARD,
+    specialSections: [{ type: "ship", atIndex: 4 }, { type: "gravity", atIndex: 9 }, { type: "ball", atIndex: 14 }, { type: "ship", atIndex: 20 }, { type: "gravity", atIndex: 25 }, { type: "ball", atIndex: 30 }],
+    shipWavelength: 550, shipHalfGap: 84, shipSectionLen: 1900, shipSpikeEvery: 350,
+    ballCorridorHalf: 75, ballSectionLen: 1800, ballMinFlipSec: 0.6, gravSpikes: 3 },
 ];
 
 const LEVELS = LEVEL_CFGS.map((cfg, i) => ({
   cfg, palette: PALETTES[i], data: generateLevel(cfg),
 }));
+const MAX_DIFFICULTY = LEVELS.length;
 
 // ============================================================
 // AUDIO — tiny procedural synth loop, tempo scales with level
@@ -323,16 +431,19 @@ const LEVELS = LEVEL_CFGS.map((cfg, i) => ({
 let audioCtx = null, masterGain = null, muted = false;
 let BPM = 132, beatLen = 60 / BPM, nextNoteTime = 0, noteIndex = 0;
 const bassPattern = [55, 55, 82.4, 55, 61.7, 61.7, 82.4, 73.4];
+function applyVolume() {
+  if (masterGain) masterGain.gain.value = (muted || blackout) ? 0 : 0.16;
+}
 function initAudio() {
   if (audioCtx) return;
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   masterGain = audioCtx.createGain();
-  masterGain.gain.value = muted ? 0 : 0.16;
   masterGain.connect(audioCtx.destination);
+  applyVolume();
   nextNoteTime = audioCtx.currentTime + 0.05;
 }
 function setTempoForLevel(difficulty) {
-  BPM = 124 + difficulty * 4;
+  BPM = 124 + Math.min(difficulty, 14) * 4;
   beatLen = 60 / BPM;
 }
 function playNote(freq, time, dur, type, vol) {
@@ -346,7 +457,8 @@ function playNote(freq, time, dur, type, vol) {
   osc.start(time); osc.stop(time + dur + 0.02);
 }
 function audioScheduler() {
-  if (!audioCtx || muted || gameState !== "playing") return;
+  if (!audioCtx || muted || blackout || gameState !== "playing") return;
+  if (nextNoteTime < audioCtx.currentTime) nextNoteTime = audioCtx.currentTime + 0.05; // no burst after pause/cover
   while (nextNoteTime < audioCtx.currentTime + 0.15) {
     const bass = bassPattern[noteIndex % bassPattern.length];
     playNote(bass, nextNoteTime, beatLen * 0.9, "sawtooth", 0.5);
@@ -356,10 +468,7 @@ function audioScheduler() {
     noteIndex++;
   }
 }
-function toggleMute() {
-  muted = !muted;
-  if (masterGain) masterGain.gain.value = muted ? 0 : 0.16;
-}
+function toggleMute() { muted = !muted; applyVolume(); }
 
 // ============================================================
 // INPUT
@@ -383,20 +492,18 @@ function getCanvasXY(e) {
 }
 function pointInRect(pt, r) { return pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h; }
 
-// top-right pause button & top-left menu button (during play)
 const PAUSE_BTN = { x: CFG.W - 60, y: 20, w: 40, h: 40 };
 const MENUBTN_BTN = { x: 20, y: 20, w: 90, h: 40 };
-let menuButtonRects = []; // computed once for level-select grid
+let menuButtonRects = [];
 
 function buildMenuRects() {
   menuButtonRects = [];
-  const cols = 5, rows = 2;
-  const bw = 210, bh = 170, gapX = 24, gapY = 24;
+  const cols = 5, rows = 4;
+  const bw = 210, bh = 118, gapX = 24, gapY = 14;
   const totalW = cols * bw + (cols - 1) * gapX;
-  const totalH = rows * bh + (rows - 1) * gapY;
   const startX = (CFG.W - totalW) / 2;
-  const startY = (CFG.H - totalH) / 2 + 30;
-  for (let i = 0; i < 10; i++) {
+  const startY = 128;
+  for (let i = 0; i < 20; i++) {
     const col = i % cols, row = Math.floor(i / cols);
     menuButtonRects.push({ x: startX + col * (bw + gapX), y: startY + row * (bh + gapY), w: bw, h: bh, idx: i });
   }
@@ -405,9 +512,6 @@ buildMenuRects();
 
 function handlePointerDown(e) {
   if (e.cancelable) e.preventDefault();
-  // Grab keyboard focus on every interaction — critical when this page is
-  // shown inside an embedded/iframed preview, where a click does NOT
-  // automatically hand keyboard focus to the frame the way a plain tab does.
   canvas.focus({ preventScroll: true });
   const pt = getCanvasXY(e);
 
@@ -421,28 +525,31 @@ function handlePointerDown(e) {
     if (pointInRect(pt, PAUSE_BTN)) { togglePause(); return; }
     if (pointInRect(pt, MENUBTN_BTN)) { goToMenu(); return; }
   }
-  if (gameState === "paused") return; // ignore jump input while paused
+  if (gameState === "paused") return;
   pressDown();
 }
 
+function toggleCover() {
+  blackout = !blackout;
+  document.documentElement.classList.toggle("cover", blackout);
+  applyVolume();
+}
+
 function handleKeyDown(e) {
+  if (e.repeat && e.code !== "Space" && e.code !== "ArrowUp") return; // toggles must not auto-repeat
   if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); if (gameState !== "paused") pressDown(); }
   else if (e.code === "KeyM") toggleMute();
   else if (e.code === "KeyR") { if (gameState === "win" || gameState === "playing" || gameState === "paused") restartLevel(true); }
   else if (e.code === "KeyP") { if (gameState === "playing" || gameState === "paused") togglePause(); }
+  else if (e.code === "KeyN") { if (gameState === "win" && currentLevelIdx < LEVELS.length - 1) selectLevel(currentLevelIdx + 1); }
   else if (e.code === "Escape") { goToMenu(); }
-  else if (e.code === "ShiftLeft" || e.code === "ShiftRight") { blackout = !blackout; } // secret — no UI acknowledgement anywhere
+  else if (e.code === "ShiftLeft") { toggleCover(); }
 }
 function handleKeyUp(e) {
   if (e.code === "Space" || e.code === "ArrowUp") pressUp();
 }
-// Bound on window, and canvas gets an explicit focus grab on every
-// pointer interaction — this keeps keybinds working whether the page is
-// opened directly, embedded in an iframe/preview, or hosted behind a
-// wrapper that intercepts focus differently. (Deliberately NOT also bound
-// on document — keydown bubbles from document to window for the same
-// event, so binding both fires every key twice, which is invisible for
-// one-shot actions but cancels out toggles like pause/blackout/mute.)
+// Bound ONCE, on window only (binding on both window and document makes every
+// key fire twice, which silently cancels out toggles like pause).
 window.addEventListener("keydown", handleKeyDown);
 window.addEventListener("keyup", handleKeyUp);
 canvas.addEventListener("mousedown", handlePointerDown);
@@ -450,7 +557,6 @@ window.addEventListener("mouseup", pressUp);
 canvas.addEventListener("touchstart", handlePointerDown, { passive: false });
 window.addEventListener("touchend", e => { if (e.cancelable) e.preventDefault(); pressUp(); }, { passive: false });
 
-// Try to grab focus immediately and whenever the tab becomes visible again.
 window.addEventListener("load", () => canvas.focus({ preventScroll: true }));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) canvas.focus({ preventScroll: true }); });
 canvas.focus({ preventScroll: true });
@@ -472,7 +578,7 @@ function freshPlayer() {
     gravitySign: 1,
     grounded: true,
     angle: 0,
-    lastFlip: -99,
+    flipTimer: 0,
     alive: true,
   };
 }
@@ -497,9 +603,7 @@ function restartLevel(manual) {
   gameState = "levelIntro";
 }
 
-function goToMenu() {
-  gameState = "menu";
-}
+function goToMenu() { gameState = "menu"; }
 
 function togglePause() {
   if (gameState === "playing") gameState = "paused";
@@ -516,9 +620,7 @@ particles = [];
 const PVIS = CFG.PLAYER_SIZE;
 const PHAZ = CFG.HAZARD_BOX;
 
-function playerWorldBox() {
-  return { x: player.worldX - PVIS / 2, y: player.y, w: PVIS, h: PVIS };
-}
+function playerWorldBox() { return { x: player.worldX - PVIS / 2, y: player.y, w: PVIS, h: PVIS }; }
 function playerHazardBox() {
   const cx = player.worldX, cy = player.y + PVIS / 2;
   return { x: cx - PHAZ / 2, y: cy - PHAZ / 2, w: PHAZ, h: PHAZ };
@@ -540,17 +642,21 @@ function killPlayer() {
       color: `hsl(${Math.random() * 50 + 10},90%,60%)`,
     });
   }
-  setTimeout(() => { restartLevel(false); }, 620);
+  setTimeout(() => { if (gameState === "dead") restartLevel(false); }, 620);
 }
 
 function updatePhysics(dt) {
   const speed = currentLevel.cfg.speed;
   player.worldX += speed * dt;
+  player.flipTimer = Math.max(0, player.flipTimer - dt);
 
   if (player.mode === "ship") {
-    const accel = input.held ? -PHYS.SHIP_UP_ACCEL : PHYS.GRAVITY;
-    player.vy += player.gravitySign * accel * dt;
-    player.vy = Math.max(-PHYS.SHIP_MAX_VY, Math.min(PHYS.SHIP_MAX_VY, player.vy));
+    // work in the "gravity frame" so the same code handles flipped gravity
+    const g = player.gravitySign;
+    let v = player.vy * g;
+    v += (input.held ? -PHYS.SHIP_UP_ACCEL : PHYS.GRAVITY) * dt;
+    v = Math.max(-PHYS.SHIP_MAX_UP, Math.min(PHYS.SHIP_MAX_DOWN, v));
+    player.vy = v * g;
   } else {
     player.vy += player.gravitySign * PHYS.GRAVITY * dt;
   }
@@ -572,13 +678,13 @@ function updatePhysics(dt) {
     if (player.grounded) player.angle = Math.round(player.angle / 90) * 90;
     else player.angle += (player.gravitySign >= 0 ? 1 : -1) * 480 * dt;
   } else if (player.mode === "ship") {
-    const targetAngle = (player.vy / PHYS.SHIP_MAX_VY) * 28 * player.gravitySign;
+    const targetAngle = (player.vy / PHYS.SHIP_MAX_DOWN) * 28 * player.gravitySign;
     player.angle += (targetAngle - player.angle) * Math.min(1, dt * 10);
   } else if (player.mode === "ball") {
     player.angle += 260 * dt;
-    if (input.pressedEdge) {
-      const now = performance.now() / 1000;
-      if (now - player.lastFlip > PHYS.FLIP_COOLDOWN) { player.gravitySign *= -1; player.lastFlip = now; }
+    if (input.pressedEdge && player.flipTimer <= 0) {
+      player.gravitySign *= -1;
+      player.flipTimer = PHYS.FLIP_COOLDOWN;
     }
   }
 
@@ -656,8 +762,10 @@ function collidePortals() {
   const box = playerWorldBox();
   for (const p of currentLevel.data.portals) {
     if (!aabbOverlap(box, p)) continue;
-    if (p.kind === "cube" || p.kind === "ship" || p.kind === "ball") player.mode = p.kind;
-    else if (p.kind === "gravUp") player.gravitySign = -1;
+    if (p.kind === "cube" || p.kind === "ship" || p.kind === "ball") {
+      player.mode = p.kind;
+      player.gravitySign = 1;   // every mode barrier resets to normal gravity
+    } else if (p.kind === "gravUp") player.gravitySign = -1;
     else if (p.kind === "gravDown") player.gravitySign = 1;
   }
 }
@@ -688,12 +796,14 @@ function drawBlocks(pal) {
   for (const b of currentLevel.data.blocks) {
     const sx = worldToScreenX(b.x);
     if (sx + b.w < -50 || sx > CFG.W + 50) continue;
+    if (b.y > CFG.H || b.y + b.h < 0) continue;
+    const top = Math.max(b.y, -10);
     const grad = ctx.createLinearGradient(sx, b.y, sx, b.y + Math.min(b.h, 60));
     grad.addColorStop(0, pal.blockA); grad.addColorStop(1, pal.blockB);
-    ctx.fillStyle = grad; ctx.fillRect(sx, b.y, b.w, b.h);
-    ctx.fillStyle = "rgba(0,0,0,0.28)"; ctx.fillRect(sx, b.y, b.w, 6);
-    ctx.strokeStyle = "rgba(255,255,255,0.15)";
-    ctx.strokeRect(sx + 0.5, b.y + 0.5, b.w - 1, Math.min(b.h, 60) - 1);
+    ctx.fillStyle = grad; ctx.fillRect(sx, top, b.w, b.y + b.h - top);
+    ctx.fillStyle = "rgba(0,0,0,0.28)";
+    ctx.fillRect(sx, b.y, b.w, 6);
+    ctx.fillRect(sx, b.y + b.h - 6, b.w, 6);
   }
 }
 
@@ -744,15 +854,19 @@ function drawOrbs() {
   }
 }
 
+// Full-height barriers: drawn from the top of the screen to the bottom.
 function drawPortals() {
   const colorMap = { cube: "#ffffff", ship: "#5affb0", ball: "#ff9d5a", gravUp: "#c56aff", gravDown: "#c56aff" };
+  const labelMap = { cube: "CUBE", ship: "SHIP", ball: "BALL", gravUp: "GRAV \u25B2", gravDown: "GRAV \u25BC" };
   for (const p of currentLevel.data.portals) {
     const sx = worldToScreenX(p.x);
     if (sx + p.w < -50 || sx > CFG.W + 50) continue;
-    ctx.fillStyle = colorMap[p.kind] + "33"; ctx.fillRect(sx, p.y, p.w, p.h);
-    ctx.strokeStyle = colorMap[p.kind]; ctx.lineWidth = 3; ctx.strokeRect(sx, p.y, p.w, p.h);
-    ctx.fillStyle = colorMap[p.kind]; ctx.font = "11px Segoe UI"; ctx.textAlign = "center";
-    ctx.fillText(p.kind.toUpperCase(), sx + p.w / 2, p.y - 8);
+    const col = colorMap[p.kind];
+    ctx.fillStyle = col + "33"; ctx.fillRect(sx, 0, p.w, CFG.H);
+    ctx.fillStyle = col + "88"; ctx.fillRect(sx, 0, 4, CFG.H); ctx.fillRect(sx + p.w - 4, 0, 4, CFG.H);
+    ctx.fillStyle = col; ctx.font = "bold 12px Segoe UI"; ctx.textAlign = "center";
+    ctx.fillText(labelMap[p.kind], sx + p.w / 2, 110);
+    ctx.fillText(labelMap[p.kind], sx + p.w / 2, CFG.H - 60);
   }
 }
 
@@ -761,7 +875,7 @@ function drawEndMarker() {
   const sx = worldToScreenX(endX);
   if (sx < -50 || sx > CFG.W + 50) return;
   ctx.fillStyle = "#5aff9d"; ctx.fillRect(sx, 0, 6, CFG.H);
-  ctx.font = "16px Segoe UI"; ctx.fillStyle = "#5aff9d"; ctx.fillText("FINISH", sx + 12, 40);
+  ctx.font = "16px Segoe UI"; ctx.fillStyle = "#5aff9d"; ctx.textAlign = "left"; ctx.fillText("FINISH", sx + 12, 40);
 }
 
 function drawPlayer(pal) {
@@ -784,7 +898,7 @@ function drawPlayer(pal) {
   ctx.restore();
   if (player.gravitySign < 0) {
     ctx.fillStyle = "rgba(197,106,255,0.85)"; ctx.font = "12px Segoe UI"; ctx.textAlign = "center";
-    ctx.fillText("▲ grav", sx, sy - PVIS / 2 - 10);
+    ctx.fillText("\u25B2 grav", sx, sy - PVIS / 2 - 10);
   }
 }
 
@@ -801,22 +915,20 @@ function drawHUD(pal) {
   const pct = Math.min(100, Math.max(0, (player.worldX / (currentLevel.data.length - 600)) * 100));
   ctx.fillStyle = "rgba(255,255,255,0.15)"; ctx.fillRect(130, 24, CFG.W - 320, 14);
   ctx.fillStyle = pal.accent; ctx.fillRect(130, 24, (CFG.W - 320) * (pct / 100), 14);
-  ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.strokeRect(130.5, 24.5, CFG.W - 321, 13);
+  ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.lineWidth = 1; ctx.strokeRect(130.5, 24.5, CFG.W - 321, 13);
   ctx.fillStyle = "#fff"; ctx.font = "13px Segoe UI"; ctx.textAlign = "left";
   ctx.fillText(pct.toFixed(1) + "%", 130, 58);
   ctx.textAlign = "right"; ctx.fillText("Attempt " + attempts, CFG.W - 130, 58);
   ctx.textAlign = "center";
-  ctx.fillText("Lv " + (currentLevelIdx + 1) + " — " + currentLevel.cfg.name + (muted ? "  (muted)" : ""), CFG.W / 2, 20);
+  ctx.fillText("Lv " + (currentLevelIdx + 1) + " \u2014 " + currentLevel.cfg.name + (muted ? "  (muted)" : ""), CFG.W / 2, 20);
   ctx.font = "11px Segoe UI"; ctx.fillStyle = "rgba(255,255,255,0.7)";
   ctx.fillText("Mode: " + player.mode.toUpperCase(), CFG.W / 2, 70);
 
-  // menu button
   ctx.fillStyle = "rgba(255,255,255,0.12)"; ctx.fillRect(MENUBTN_BTN.x, MENUBTN_BTN.y, MENUBTN_BTN.w, MENUBTN_BTN.h);
   ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.strokeRect(MENUBTN_BTN.x + 0.5, MENUBTN_BTN.y + 0.5, MENUBTN_BTN.w - 1, MENUBTN_BTN.h - 1);
   ctx.fillStyle = "#fff"; ctx.font = "13px Segoe UI"; ctx.textAlign = "center";
   ctx.fillText("MENU", MENUBTN_BTN.x + MENUBTN_BTN.w / 2, MENUBTN_BTN.y + 26);
 
-  // pause button
   ctx.fillStyle = "rgba(255,255,255,0.12)"; ctx.fillRect(PAUSE_BTN.x, PAUSE_BTN.y, PAUSE_BTN.w, PAUSE_BTN.h);
   ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.strokeRect(PAUSE_BTN.x + 0.5, PAUSE_BTN.y + 0.5, PAUSE_BTN.w - 1, PAUSE_BTN.h - 1);
   ctx.fillStyle = "#fff";
@@ -835,29 +947,26 @@ function drawMenu() {
   g.addColorStop(0, "#171a2c"); g.addColorStop(1, "#05060c");
   ctx.fillStyle = g; ctx.fillRect(0, 0, CFG.W, CFG.H);
   ctx.textAlign = "center"; ctx.fillStyle = "#fff";
-  ctx.font = "bold 40px Segoe UI"; ctx.fillText("GEOMETRY RUSH", CFG.W / 2, 80);
+  ctx.font = "bold 38px Segoe UI"; ctx.fillText("GEOMETRY RUSH", CFG.W / 2, 62);
   ctx.font = "14px Segoe UI"; ctx.fillStyle = "rgba(255,255,255,0.6)";
-  ctx.fillText("Select a level — difficulty rises from 1 to 10", CFG.W / 2, 108);
+  ctx.fillText("Select a level \u2014 difficulty rises from 1 to " + MAX_DIFFICULTY, CFG.W / 2, 92);
 
   for (const r of menuButtonRects) {
     const lvl = LEVELS[r.idx];
-    const t = lvl.cfg.difficulty / 10;
+    const t = lvl.cfg.difficulty / MAX_DIFFICULTY;
     const col = `hsl(${140 - t * 140}, 80%, 55%)`;
-    ctx.fillStyle = "rgba(255,255,255,0.06)";
-    ctx.fillRect(r.x, r.y, r.w, r.h);
-    ctx.strokeStyle = col; ctx.lineWidth = 2.5;
-    ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
-    ctx.fillStyle = col; ctx.font = "bold 30px Segoe UI";
-    ctx.fillText(String(r.idx + 1), r.x + r.w / 2, r.y + 55);
-    ctx.fillStyle = "#fff"; ctx.font = "15px Segoe UI";
-    ctx.fillText(lvl.cfg.name, r.x + r.w / 2, r.y + 90);
+    ctx.fillStyle = "rgba(255,255,255,0.06)"; ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+    ctx.fillStyle = col; ctx.font = "bold 26px Segoe UI";
+    ctx.fillText(String(r.idx + 1), r.x + r.w / 2, r.y + 34);
+    ctx.fillStyle = "#fff"; ctx.font = "14px Segoe UI";
+    ctx.fillText(lvl.cfg.name, r.x + r.w / 2, r.y + 58);
     ctx.font = "11px Segoe UI"; ctx.fillStyle = "rgba(255,255,255,0.55)";
-    ctx.fillText("Difficulty " + lvl.cfg.difficulty + "/10", r.x + r.w / 2, r.y + 112);
-    const best = attemptsByLevel[r.idx];
-    ctx.fillText(best ? "Attempts: " + best : "Not played yet", r.x + r.w / 2, r.y + 132);
-    // small palette swatch
+    ctx.fillText("Difficulty " + lvl.cfg.difficulty + "/" + MAX_DIFFICULTY, r.x + r.w / 2, r.y + 77);
+    const att = attemptsByLevel[r.idx];
+    ctx.fillText(att ? "Attempts: " + att : "Not played yet", r.x + r.w / 2, r.y + 94);
     ctx.fillStyle = lvl.palette.blockA;
-    ctx.fillRect(r.x + r.w / 2 - 30, r.y + 145, 60, 8);
+    ctx.fillRect(r.x + r.w / 2 - 30, r.y + 104, 60, 6);
   }
 }
 
@@ -868,8 +977,8 @@ function drawOverlay() {
     ctx.font = "bold 34px Segoe UI";
     ctx.fillText("Level " + (currentLevelIdx + 1) + ": " + currentLevel.cfg.name, CFG.W / 2, CFG.H / 2 - 40);
     ctx.font = "16px Segoe UI";
-    ctx.fillText("Difficulty " + currentLevel.cfg.difficulty + "/10 — press SPACE / click / tap to launch", CFG.W / 2, CFG.H / 2);
-    ctx.fillText("Cube: tap to jump • Ship: hold to fly • Ball: tap to flip gravity", CFG.W / 2, CFG.H / 2 + 28);
+    ctx.fillText("Difficulty " + currentLevel.cfg.difficulty + "/" + MAX_DIFFICULTY + " \u2014 press SPACE / click / tap to launch", CFG.W / 2, CFG.H / 2);
+    ctx.fillText("Cube: tap to jump \u2022 Ship: hold to fly \u2022 Ball: tap to flip gravity", CFG.W / 2, CFG.H / 2 + 28);
   } else if (gameState === "paused") {
     ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, 0, CFG.W, CFG.H);
     ctx.fillStyle = "#fff"; ctx.textAlign = "center";
@@ -882,7 +991,7 @@ function drawOverlay() {
     ctx.fillStyle = "#fff"; ctx.font = "18px Segoe UI";
     ctx.fillText("Finished in " + attempts + " attempt" + (attempts === 1 ? "" : "s"), CFG.W / 2, CFG.H / 2 + 20);
     ctx.font = "14px Segoe UI";
-    ctx.fillText("Press R to replay, ESC for menu" + (currentLevelIdx < 9 ? ", or click MENU to pick the next level" : ""), CFG.W / 2, CFG.H / 2 + 50);
+    ctx.fillText("R = replay  \u2022  ESC = menu" + (currentLevelIdx < LEVELS.length - 1 ? "  \u2022  N = next level" : ""), CFG.W / 2, CFG.H / 2 + 50);
   }
 }
 
@@ -908,17 +1017,10 @@ function frame(now) {
 
   audioScheduler();
 
-  // ---- SECRET: if blackout is active, render nothing else at all ----
-  if (blackout) {
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, CFG.W, CFG.H);
-    return;
-  }
+  // Cover mode: the page shows a generic loading spinner (CSS), so skip drawing.
+  if (blackout) return;
 
-  if (gameState === "menu") {
-    drawMenu();
-    return;
-  }
+  if (gameState === "menu") { drawMenu(); return; }
 
   const pal = currentLevel.palette;
   drawBackground(pal);
